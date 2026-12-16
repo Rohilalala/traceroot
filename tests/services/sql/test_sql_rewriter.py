@@ -948,6 +948,146 @@ class TestTimeRange:
         )
         assert "'1900-01-01 00:00:00.000'" in _view_call(rendered, "spans_public_v1")
 
+    # A source joined before `p` that outputs the name answers a bare reference in
+    # ClickHouse, so a bare filter there may not be on `p` at all.
+    LEFT_OF_P = (
+        " JOIN spans AS p ON p.span_id = c.parent_span_id WHERE span_start_time >= '2026-09-01'"
+    )
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "(SELECT parent_span_id, span_start_time FROM spans) AS c",
+            "(SELECT * FROM spans) AS c",
+            "(SELECT parent_span_id, (span_start_time) FROM spans) AS c",
+            "(SELECT parent_span_id, toStartOfHour(span_start_time) AS span_start_time"
+            " FROM spans) AS c",
+            "(SELECT parent_span_id, span_end_time FROM spans) AS c(parent_span_id, span_start_time)",
+            "(SELECT parent_span_id, span_start_time FROM spans"
+            " UNION ALL SELECT parent_span_id, span_end_time FROM spans) AS c",
+        ],
+        ids=["column", "star", "parenthesised", "alias", "alias list", "union"],
+    )
+    def test_a_bare_time_filter_a_source_to_its_left_can_answer_is_refused(
+        self, source: str
+    ) -> None:
+        with pytest.raises(SqlValidationError, match="ambiguous"):
+            scope_and_render(f"SELECT p.name FROM {source}{self.LEFT_OF_P}", PID)
+
+    def test_a_cte_to_its_left_that_can_answer_is_refused(self) -> None:
+        with pytest.raises(SqlValidationError, match="ambiguous"):
+            scope_and_render(
+                "WITH c AS (SELECT parent_span_id, span_start_time FROM spans)"
+                f" SELECT p.name FROM c{self.LEFT_OF_P}",
+                PID,
+            )
+
+    def test_a_source_to_its_left_beside_two_public_tables_is_refused(self) -> None:
+        # With two joins ClickHouse fails the bare name as ambiguous; this says so first.
+        with pytest.raises(SqlValidationError, match="ambiguous"):
+            scope_and_render(
+                "SELECT p.name FROM (SELECT parent_span_id, span_start_time FROM spans) AS c"
+                " JOIN spans AS p ON p.span_id = c.parent_span_id"
+                " JOIN traces AS t ON t.trace_id = p.trace_id"
+                " WHERE span_start_time >= '2026-09-01'",
+                PID,
+            )
+
+    def test_a_name_matched_in_its_own_case_is_refused(self) -> None:
+        # ClickHouse names are case-sensitive: `p` has no `SPAN_START_TIME`, `c` does.
+        with pytest.raises(SqlValidationError, match="ambiguous"):
+            scope_and_render(
+                "SELECT p.name FROM (SELECT parent_span_id, span_start_time AS SPAN_START_TIME"
+                " FROM spans) AS c JOIN spans AS p ON p.span_id = c.parent_span_id"
+                " WHERE SPAN_START_TIME >= '2026-09-01'",
+                PID,
+            )
+
+    def test_columns_to_its_left_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Layer 1 refuses COLUMNS() today; this pins the rewriter's own answer.
+        _bypass_layer1(monkeypatch)
+        with pytest.raises(SqlValidationError, match="ambiguous"):
+            scope_and_render(
+                "SELECT p.name FROM (SELECT parent_span_id, COLUMNS('span_start') FROM spans)"
+                f" AS c{self.LEFT_OF_P}",
+                PID,
+            )
+
+    @pytest.mark.parametrize(
+        "sql,tail",
+        [
+            (
+                "SELECT p.name FROM (SELECT parent_span_id, count() FROM spans GROUP BY 1) AS c"
+                + LEFT_OF_P,
+                " AS p ON",
+            ),
+            ("SELECT p.name FROM (SELECT * FROM traces) AS c" + LEFT_OF_P, " AS p ON"),
+            (
+                "SELECT p.name FROM (SELECT * EXCEPT (span_start_time) FROM spans) AS c"
+                + LEFT_OF_P,
+                " AS p ON",
+            ),
+            (
+                "SELECT p.name FROM (SELECT parent_span_id, span_start_time FROM spans)"
+                " AS c(parent_span_id, ts)" + LEFT_OF_P,
+                " AS p ON",
+            ),
+            (
+                'SELECT p.name FROM (SELECT parent_span_id, span_start_time AS "Span_Start_Time"'
+                " FROM spans) AS c" + LEFT_OF_P,
+                " AS p ON",
+            ),
+            ("SELECT p.name FROM (SELECT parent_span_id FROM spans) AS c" + LEFT_OF_P, " AS p ON"),
+            # A union takes its first arm's names.
+            (
+                "SELECT p.name FROM (SELECT parent_span_id, span_end_time FROM spans"
+                " UNION ALL SELECT parent_span_id, span_start_time FROM spans) AS c" + LEFT_OF_P,
+                " AS p ON",
+            ),
+            # On the right, the bare name is `p`'s.
+            (
+                "SELECT p.name FROM spans AS p JOIN (SELECT parent_span_id, span_start_time"
+                " FROM spans) AS c ON c.parent_span_id = p.span_id"
+                " WHERE span_start_time >= '2026-09-01'",
+                " AS p JOIN",
+            ),
+            # Qualified, the filter names its table.
+            (
+                "SELECT p.name FROM (SELECT parent_span_id, span_start_time FROM spans) AS c"
+                " JOIN spans AS p ON p.span_id = c.parent_span_id"
+                " WHERE p.span_start_time >= '2026-09-01'",
+                " AS p ON",
+            ),
+            # `c` outputs the name, but this scope does not read from it.
+            (
+                "WITH c AS (SELECT span_id, span_start_time FROM spans)"
+                " SELECT name FROM spans WHERE span_start_time >= '2026-09-01'"
+                " AND span_id IN (SELECT span_id FROM c)",
+                " AS spans WHERE",
+            ),
+        ],
+        ids=[
+            "count()",
+            "star over traces",
+            "star EXCEPT the column",
+            "alias list renaming it",
+            "a name differing only in case",
+            "without the column",
+            "union, second arm only",
+            "on the right",
+            "qualified",
+            "CTE read only by a subquery",
+        ],
+    )
+    def test_a_bare_time_filter_no_source_to_its_left_can_answer_is_bounded(
+        self, sql: str, tail: str
+    ) -> None:
+        rendered, _ = scope_and_render(sql, PID)
+        # The view call the filter bounds is the one that ends just before `tail`.
+        end = rendered.index(")" + tail) + 1
+        call = rendered[rendered.rindex("spans_public_v1(", 0, end) : end]
+        assert "'2026-09-01'" in call
+
     def test_two_bounds_on_one_side_intersect(self) -> None:
         # The caller asked for both, so the effective bound is the later one. It
         # cannot be computed here when either side is an expression, so the

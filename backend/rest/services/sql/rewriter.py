@@ -50,10 +50,10 @@ import re
 from datetime import UTC, datetime, timedelta
 
 import sqlglot.expressions as exp
-from sqlglot.optimizer.scope import build_scope
+from sqlglot.optimizer.scope import Scope, build_scope
 
 from rest.services.sql.errors import SqlValidationError
-from rest.services.sql.schema import TABLE_VIEW_MAP
+from rest.services.sql.schema import PUBLIC_TABLES, TABLE_VIEW_MAP, column_names
 from rest.services.sql.validator import (
     is_blocked_function,
     validate,
@@ -257,6 +257,91 @@ def _is_time_column(node: exp.Expression, column: str, aliases: set[str], qualif
     if table:
         return table in aliases
     return not qualified
+
+
+def _outputs(scope: Scope, name: str) -> bool:
+    """True if the derived table or CTE *scope* certainly outputs a column called *name*.
+
+    Names are compared as written: ClickHouse identifiers are case-sensitive, and
+    sqlglot keeps them as written. A column-alias list renames the outputs, a
+    union takes its first arm's names, a ``*`` expands through the public schema
+    less its ``EXCEPT`` list, and ``COLUMNS(…)`` may match anything. Any other
+    expression is named after its own text, never a bare column name.
+    """
+    alias = scope.expression.parent.args.get("alias") if scope.expression.parent else None
+    if alias is not None and alias.columns:
+        return any(column.name == name for column in alias.columns)
+    if isinstance(scope.expression, exp.SetOperation):
+        return _outputs(scope.union_scopes[0], name)
+    for projection in scope.expression.selects:
+        projection = projection.unnest()
+        if isinstance(projection, exp.Columns):
+            return True
+        if isinstance(projection, exp.Alias) or (
+            isinstance(projection, exp.Column) and not isinstance(projection.this, exp.Star)
+        ):
+            if projection.alias_or_name == name:
+                return True
+            continue
+        star = projection.this if isinstance(projection, exp.Column) else projection
+        if not isinstance(star, exp.Star) or any(
+            column.name == name for column in star.args.get("except") or []
+        ):
+            continue
+        qualifier = projection.table if isinstance(projection, exp.Column) else ""
+        for source_name, _ in scope.references:
+            source = scope.sources.get(source_name)
+            if qualifier and source_name != qualifier:
+                continue
+            if isinstance(source, Scope) and _outputs(source, name):
+                return True
+            if (
+                isinstance(source, exp.Table)
+                and source.name in PUBLIC_TABLES
+                and name in column_names(source.name)
+            ):
+                return True
+    return False
+
+
+def _refuse_an_ambiguous_bare_column(scope: Scope, table: exp.Table, column: str) -> None:
+    """Refuse a bare *column* in *scope*'s WHERE that a source left of *table* outputs.
+
+    ClickHouse reads a bare name both sides of a single join carry from the left
+    table, and refuses it as ambiguous across more joins. So in
+    ``FROM (SELECT span_start_time …) AS c JOIN spans AS p … WHERE span_start_time >= X``
+    the filter is on ``c``, and bounding ``p`` by it would drop every parent that
+    started earlier. Guessing which side the caller meant is how rows go missing,
+    so the query is refused with what to write instead.
+    """
+    select = scope.expression
+    where = select.args.get("where")
+    clauses = [select.args.get("from"), *(select.args.get("joins") or [])]
+    order = {
+        id(node): i
+        for i, node in enumerate(n for clause in clauses if clause for n in clause.walk(bfs=False))
+    }
+    if where is None or id(table) not in order:
+        return
+    names = {
+        node.name
+        for node in where.find_all(exp.Column)
+        if not node.table
+        and node.name.lower() == column
+        and node.find_ancestor(exp.Select) is select
+    }
+    for source_name, node in scope.references:
+        source = scope.sources.get(source_name)
+        if (
+            isinstance(source, Scope)
+            and order.get(id(node), len(order)) < order[id(table)]
+            and any(_outputs(source, name) for name in names)
+        ):
+            raise SqlValidationError(
+                f"`{column}` is ambiguous here: another source in the FROM clause also"
+                " outputs it. Qualify it with the alias of the table it belongs to, as in"
+                f" `<alias>.{column}`."
+            )
 
 
 def _narrowest(bounds: list[exp.Expression], func: str) -> exp.Expression | None:
@@ -558,6 +643,7 @@ def _bounds_by_table(tree: exp.Expression) -> dict[int, _Bounds]:
 
         for name, source in public:
             column = _TIME_COLUMN[source.name.lower()]
+            _refuse_an_ambiguous_bare_column(scope, source, column)
             aliases = {name.lower(), source.name.lower()}
             if source.alias:
                 aliases.add(source.alias.lower())
